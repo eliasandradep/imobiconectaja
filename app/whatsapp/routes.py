@@ -12,18 +12,20 @@ Fluxo:
   INICIO → pede CPF → identifica/cadastra cliente → pede finalidade
   → coleta descrição → IA extrai dados → confirma → pede fotos → CONCLUIDO
 """
-import base64, json, os, uuid
+import base64, json
 from datetime import datetime, timedelta
 
 import requests as req
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy.exc import IntegrityError
 
-from ..models import db, Imobiliaria, Pessoa, TelefonePessoa, Foto, ConversaBot
+from ..models import db, Imobiliaria, Pessoa, Foto, ConversaBot
 
 whatsapp_bp = Blueprint('whatsapp', __name__)
 
-ETAPAS = ['INICIO', 'CPF', 'NOME', 'FINALIDADE', 'DESCRICAO', 'CONFIRMACAO', 'FOTOS', 'CONCLUIDO']
+ETAPAS = ['INICIO', 'TERMO', 'CPF', 'NOME', 'FINALIDADE', 'DESCRICAO', 'CONFIRMACAO', 'FOTOS', 'CONCLUIDO']
+
+ALERTA_SEM_FOTOS = 'Proprietário ainda não enviou fotos'
 
 # Conversa parada há mais tempo que isso recomeça do início
 EXPIRACAO_CONVERSA = timedelta(hours=24)
@@ -141,20 +143,47 @@ def _processar(conv: dict, numero: str, tipo_msg: str, conteudo: str,
         responder(
             f'Olá! Bem-vindo à *{imob.nome}*.\n\n'
             'Vou te ajudar a cadastrar seu imóvel em poucos passos.\n\n'
-            'Para começar, me informe seu *CPF* (somente números):'
+            '📋 Antes de começar: ao continuar, você declara ser o *proprietário* do imóvel '
+            'ou seu representante autorizado, e que as informações enviadas são verdadeiras '
+            '(informações falsas podem configurar crime — art. 299 do Código Penal). '
+            f'Você também autoriza a *{imob.nome}* a usar seus dados para analisar e divulgar o anúncio.\n\n'
+            'Responda *1* para aceitar e continuar.'
         )
+        avancar('TERMO')
+        return
+
+    # ── TERMO ─────────────────────────────────────────────────────────────────
+    if etapa == 'TERMO':
+        if conteudo.strip().lower() not in ('1', 'sim', 's', 'aceito', 'aceitar', 'ok'):
+            responder('Para cadastrar seu imóvel, responda *1* para aceitar a declaração acima.')
+            return
+        responder('Obrigado! Para começar, me informe seu *CPF* (somente números):')
         avancar('CPF')
         return
 
     # ── CPF ───────────────────────────────────────────────────────────────────
     if etapa == 'CPF':
         from ..cliente.routes import _validar_cpf
+        from ..antifraude import (bloqueado, registrar_cpf_recusado, telefone_confere, MSG_BLOQUEADO)
         cpf = _validar_cpf(conteudo)
-        if not cpf:
-            responder('CPF inválido. Por favor, informe apenas os 11 dígitos do seu CPF:')
+        if cpf and bloqueado(imob.id, cpf=cpf):
+            responder(MSG_BLOQUEADO)
+            avancar('CONCLUIDO')
+            return
+        pessoa = Pessoa.query.filter_by(imobiliaria_id=imob.id, documento=cpf).first() if cpf else None
+        # CPF inválido, ou de alguém cadastrado com outro telefone (não revela o nome do titular)
+        if not cpf or (pessoa and not telefone_confere(pessoa, numero)):
+            if registrar_cpf_recusado(imob.id, telefone=numero):
+                responder(MSG_BLOQUEADO)
+                avancar('CONCLUIDO')
+            elif not cpf:
+                responder('CPF inválido. Por favor, informe apenas os 11 dígitos do seu CPF:')
+            else:
+                responder('Não foi possível validar este CPF com o seu número de WhatsApp. '
+                          'Se o CPF é seu, fale com a imobiliária para atualizar seu cadastro. '
+                          'Ou informe outro CPF:')
             return
         dados['cpf'] = cpf
-        pessoa = Pessoa.query.filter_by(imobiliaria_id=imob.id, documento=cpf).first()
         if pessoa:
             dados['pessoa_id'] = pessoa.id
             responder(
@@ -173,23 +202,15 @@ def _processar(conv: dict, numero: str, tipo_msg: str, conteudo: str,
 
     # ── NOME ──────────────────────────────────────────────────────────────────
     if etapa == 'NOME':
-        nome = conteudo.strip().title()
-        if len(nome) < 3:
-            responder('Por favor, informe seu nome completo:')
+        from ..cliente.routes import nome_valido
+        nome = ' '.join(conteudo.split()).title()
+        if not nome_valido(nome):
+            responder('Por favor, informe seu nome completo (nome e sobrenome, apenas letras):')
             return
-        pessoa = Pessoa(
-            imobiliaria_id=imob.id,
-            nome=nome,
-            documento=dados['cpf'],
-            tipo='Proprietário',
-        )
-        db.session.add(pessoa)
-        db.session.flush()
-        db.session.add(TelefonePessoa(pessoa_id=pessoa.id, numero=numero))
-        db.session.commit()
-        dados['pessoa_id'] = pessoa.id
+        # A Pessoa só é criada quando o imóvel for confirmado
+        dados['nome'] = nome
         responder(
-            f'Cadastro realizado, *{nome.split()[0]}*! ✅\n\n'
+            f'Obrigado, *{nome.split()[0]}*! ✅\n\n'
             'Você deseja anunciar o imóvel para:\n'
             '1️⃣ Venda\n2️⃣ Locação\n3️⃣ Venda e Locação\n\n'
             'Responda com o número da opção:'
@@ -267,21 +288,35 @@ def _processar(conv: dict, numero: str, tipo_msg: str, conteudo: str,
             avancar('DESCRICAO')
             return
 
-        # Salva o imóvel (entra como pendente de aprovação, ligado ao proprietário)
-        from ..cliente.routes import criar_imovel_proprietario
+        # Limites de volume (cadastros do dia, pendentes do mesmo proprietário)
+        from ..antifraude import pode_cadastrar, registrar
+        ok, msg = pode_cadastrar(imob.id, telefone=numero, cpf=dados.get('cpf'))
+        if not ok:
+            responder(msg)
+            avancar('CONCLUIDO')
+            return
+
+        # Cria o proprietário (só agora) e o imóvel, pendente de aprovação
+        from ..cliente.routes import criar_imovel_proprietario, obter_ou_criar_proprietario
+        pessoa = obter_ou_criar_proprietario(imob, dados.get('cpf'), dados.get('nome'), numero,
+                                             pessoa_id=dados.get('pessoa_id'))
         extraido = dict(dados.get('extraido', {}))
         extraido['finalidade'] = dados['finalidade']
         extraido['descricao'] = extraido.get('descricao') or dados.get('descricao_raw', '')
-        imovel = criar_imovel_proprietario(imob, dados.get('pessoa_id'), extraido, origem='WhatsApp')
+        imovel = criar_imovel_proprietario(imob, pessoa.id, extraido, origem='WhatsApp',
+                                           alertas_extra=[ALERTA_SEM_FOTOS])
         if not imovel:
+            db.session.rollback()
             responder('Erro: nenhum tipo de imóvel cadastrado. Contate a imobiliária.')
             return
         db.session.commit()
+        registrar(imob.id, 'cadastro', telefone=numero)
+        dados['pessoa_id'] = pessoa.id
         dados['imovel_id'] = imovel.id
 
         responder(
-            '🎉 Imóvel cadastrado!\n\n'
-            'Agora envie as *fotos do imóvel* pelo WhatsApp.\n'
+            '🎉 Imóvel registrado!\n\n'
+            'Agora envie as *fotos do imóvel* pelo WhatsApp (pelo menos 1).\n'
             'Quando terminar de enviar todas as fotos, escreva *"pronto"*.'
         )
         avancar('FOTOS')
@@ -289,10 +324,19 @@ def _processar(conv: dict, numero: str, tipo_msg: str, conteudo: str,
 
     # ── FOTOS ─────────────────────────────────────────────────────────────────
     if etapa == 'FOTOS':
+        from ..models import Imovel
         imovel_id = dados.get('imovel_id')
+        imovel = Imovel.query.filter_by(id=imovel_id, imobiliaria_id=imob.id).first() if imovel_id else None
+        if not imovel:
+            responder('Não encontrei o cadastro em andamento. Envie uma mensagem para começar de novo.')
+            avancar('CONCLUIDO')
+            return
 
         if conteudo.strip().lower() in ('pronto', 'ok', 'fim', 'finalizar', 'concluir'):
-            total = Foto.query.filter_by(imovel_id=imovel_id).count() if imovel_id else 0
+            total = Foto.query.filter_by(imovel_id=imovel.id).count()
+            if not total:
+                responder('Envie pelo menos *1 foto* do imóvel antes de finalizar.')
+                return
             responder(
                 f'✅ *Cadastro concluído com sucesso!*\n\n'
                 f'Recebemos {total} foto(s) do seu imóvel.\n'
@@ -302,26 +346,21 @@ def _processar(conv: dict, numero: str, tipo_msg: str, conteudo: str,
             avancar('CONCLUIDO')
             return
 
-        if tipo_msg == 'image' and imovel_id:
+        if tipo_msg == 'image':
+            from ..cliente.routes import salvar_foto_proprietario
             conteudo_img = _baixar_midia(msg_data, imob)
             if not conteudo_img:
                 responder('Não consegui receber essa foto. Pode enviar novamente?')
                 return
-            upload_dir = os.path.join(
-                current_app.root_path, 'static', 'uploads', str(imob.id), 'imoveis', str(imovel_id)
-            )
-            os.makedirs(upload_dir, exist_ok=True)
-            nome_arquivo = f'{uuid.uuid4().hex}.jpg'
-            with open(os.path.join(upload_dir, nome_arquivo), 'wb') as f:
-                f.write(conteudo_img)
-            ja_tem_fotos = Foto.query.filter_by(imovel_id=imovel_id).count() > 0
-            db.session.add(Foto(
-                imovel_id=imovel_id,
-                url=f'uploads/{imob.id}/imoveis/{imovel_id}/{nome_arquivo}',
-                principal=not ja_tem_fotos,
-            ))
+            salvo, motivo = salvar_foto_proprietario(imob, imovel, conteudo_img)
+            if not salvo:
+                responder(f'{motivo} Envie outra foto.')
+                return
+            # Primeira foto recebida: remove o alerta de "sem fotos"
+            imovel.alerta_moderacao = '\n'.join(
+                a for a in (imovel.alerta_moderacao or '').split('\n') if a and a != ALERTA_SEM_FOTOS) or None
             db.session.commit()
-            total = Foto.query.filter_by(imovel_id=imovel_id).count()
+            total = Foto.query.filter_by(imovel_id=imovel.id).count()
             responder(f'📸 Foto {total} recebida! Envie mais ou escreva *"pronto"* para finalizar.')
         return
 
@@ -384,6 +423,16 @@ def webhook(token):
         if not lido:
             return jsonify({'ok': True})
         numero, tipo_msg, conteudo, msg_data = lido
+
+        # Telefone bloqueado: avisa no máximo uma vez por dia e ignora o resto
+        from ..antifraude import bloqueado, contar, registrar, MSG_BLOQUEADO
+        if bloqueado(imob.id, telefone=numero):
+            if not contar(imob.id, 'aviso_bloqueio', 24, telefone=numero):
+                registrar(imob.id, 'aviso_bloqueio', telefone=numero)
+                _enviar(numero, MSG_BLOQUEADO, imob)
+            ConversaBot.query.filter_by(imobiliaria_id=imob.id, telefone=numero).delete()
+            db.session.commit()
+            return jsonify({'ok': True})
 
         conversa = _carregar_conversa(imob, numero)
         conv = {'etapa': conversa.etapa, 'dados': json.loads(conversa.dados_json or '{}')}

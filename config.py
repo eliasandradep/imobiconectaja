@@ -42,3 +42,7 @@ class Config:
     EVOLUTION_API_KEY  = os.environ.get('EVOLUTION_API_KEY', '')
     EVOLUTION_INSTANCE = os.environ.get('EVOLUTION_INSTANCE', '')
     MAIL_DEFAULT_SENDER = os.environ.get('MAIL_DEFAULT_SENDER', MAIL_USERNAME)
+    # ── CAPTCHA do portal do proprietário (Cloudflare Turnstile) ────
+    # Sem as chaves, o portal funciona sem CAPTCHA.
+    TURNSTILE_SITE_KEY   = os.environ.get('TURNSTILE_SITE_KEY', '')
+    TURNSTILE_SECRET_KEY = os.environ.get('TURNSTILE_SECRET_KEY', '')

@@ -133,6 +133,8 @@ class Imovel(db.Model):
     status_publicacao = db.Column(db.String(20), default='publicado')
     # Origem do cadastro: Painel | API | WhatsApp | Portal
     origem_cadastro   = db.Column(db.String(20), default='Painel')
+    # Alertas antifraude para o corretor revisar (IA, preço, CEP, foto repetida...)
+    alerta_moderacao  = db.Column(db.Text)
 
     fotos        = db.relationship('Foto',      backref='imovel',             lazy=True,
                                    cascade="all, delete-orphan")
@@ -158,6 +160,8 @@ class Foto(db.Model):
     url         = db.Column(db.String(255), nullable=False)
     principal   = db.Column(db.Boolean, default=False)
     data_upload = db.Column(db.DateTime, default=datetime.utcnow)
+    # Hash perceptual (dHash 64 bits em hex) para detectar a mesma foto em outros anúncios
+    phash       = db.Column(db.String(16))
 
 
 TIPOS_PESSOA    = ['Cliente', 'Corretor', 'Proprietário', 'Locatário', 'Interessado', 'Outro']
@@ -343,3 +347,32 @@ class UsoIA(db.Model):
     __table_args__ = (
         db.UniqueConstraint('imobiliaria_id', 'mes', name='uq_uso_ia_imob_mes'),
     )
+
+
+class BloqueioCadastro(db.Model):
+    """
+    Bloqueio de cadastros pelo proprietário (bot/portal), por imobiliária.
+    tipo: 'telefone' | 'cpf' | 'ip'. expira_em NULL = permanente (bloqueio manual).
+    """
+    __tablename__ = 'bloqueios_cadastro'
+    id             = db.Column(db.Integer, primary_key=True)
+    imobiliaria_id = db.Column(db.Integer, db.ForeignKey('imobiliarias.id'), nullable=False)
+    tipo           = db.Column(db.String(10), nullable=False)
+    valor          = db.Column(db.String(64), nullable=False)
+    motivo         = db.Column(db.String(200))
+    criado_em      = db.Column(db.DateTime, default=datetime.utcnow)
+    expira_em      = db.Column(db.DateTime)
+
+    __table_args__ = (
+        db.UniqueConstraint('imobiliaria_id', 'tipo', 'valor', name='uq_bloqueio_imob_tipo_valor'),
+    )
+
+
+class TentativaCadastro(db.Model):
+    """Eventos do cadastro pelo proprietário, usados nos limites de volume (por imobiliária)."""
+    __tablename__ = 'tentativas_cadastro'
+    id             = db.Column(db.Integer, primary_key=True)
+    imobiliaria_id = db.Column(db.Integer, db.ForeignKey('imobiliarias.id'), nullable=False, index=True)
+    chave          = db.Column(db.String(80), nullable=False, index=True)   # ex: 'tel:1288887777', 'ip:1.2.3.4'
+    evento         = db.Column(db.String(20), nullable=False)               # cpf_recusado | cadastro | otp_envio | otp_falha
+    criado_em      = db.Column(db.DateTime, default=datetime.utcnow, index=True)

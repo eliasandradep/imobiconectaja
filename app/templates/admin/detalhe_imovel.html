@@ -99,6 +99,11 @@
                 <i class="bi bi-star-fill me-1"></i> Destaque
             </span>
             {% endif %}
+            {% if imovel.pendente %}
+            <span class="badge bg-warning text-dark fs-6 px-3 py-2">
+                <i class="bi bi-hourglass-split me-1"></i> Pendente · {{ imovel.origem_cadastro or 'Proprietário' }}
+            </span>
+            {% endif %}
             {% if imovel.mostra_permuta %}
             <span class="badge bg-success-subtle text-success-emphasis border border-success-subtle fs-6 px-3 py-2"
                   title="{{ imovel.permuta_obs or '' }}">
@@ -106,6 +111,15 @@
             </span>
             {% endif %}
         </div>
+
+        {% if imovel.pendente and imovel.alerta_moderacao %}
+        <div class="alert alert-danger small">
+            <div class="fw-bold mb-1"><i class="bi bi-exclamation-triangle-fill me-1"></i>Pontos para revisar antes de publicar</div>
+            <ul class="mb-0 ps-3">
+                {% for alerta in imovel.alerta_moderacao.split('\n') if alerta %}<li>{{ alerta }}</li>{% endfor %}
+            </ul>
+        </div>
+        {% endif %}
 
         {# Valores #}
         <div class="card">

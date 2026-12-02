@@ -59,16 +59,39 @@
                         {% if imovel.proprietario %}
                         <div class="small text-muted fw-normal"><i class="bi bi-person"></i> {{ imovel.proprietario.nome }}</div>
                         {% endif %}
+                        {% if imovel.pendente and imovel.alerta_moderacao %}
+                        <div class="small fw-normal mt-1 text-danger">
+                            {% for alerta in imovel.alerta_moderacao.split('
+') if alerta %}
+                            <div><i class="bi bi-exclamation-triangle-fill me-1"></i>{{ alerta }}</div>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
                     </td>
                     <td>{{ imovel.tipo.nome }}</td>
                     <td class="text-primary fw-bold">{{ imovel.preco | moeda }}</td>
                     <td class="text-center">
                         {% if imovel.pendente %}
-                        <form method="POST" action="{{ url_for('admin.publicar_imovel', id=imovel.id) }}" class="d-inline">
-                            <button type="submit" class="btn btn-sm btn-success shadow-sm me-1" title="Aprovar e publicar no site">
-                                <i class="bi bi-check2-circle"></i> Publicar
-                            </button>
-                        </form>
+                        <div class="d-inline-flex gap-1 mb-1">
+                            <form method="POST" action="{{ url_for('admin.publicar_imovel', id=imovel.id) }}">
+                                <button type="submit" class="btn btn-sm btn-success shadow-sm" title="Aprovar e publicar no site">
+                                    <i class="bi bi-check2-circle"></i> Publicar
+                                </button>
+                            </form>
+                            <form method="POST" action="{{ url_for('admin.recusar_imovel', id=imovel.id) }}"
+                                  onsubmit="return confirm('Recusar o imóvel {{ imovel.codigo_ref }}? Ele e as fotos serão apagados.')">
+                                <button type="submit" class="btn btn-sm btn-outline-danger shadow-sm" title="Recusar e apagar">
+                                    <i class="bi bi-x-circle"></i> Recusar
+                                </button>
+                            </form>
+                            <form method="POST" action="{{ url_for('admin.recusar_imovel', id=imovel.id) }}"
+                                  onsubmit="return confirm('Recusar {{ imovel.codigo_ref }} e BLOQUEAR o CPF e o telefone do proprietário para novos cadastros?')">
+                                <input type="hidden" name="bloquear" value="1">
+                                <button type="submit" class="btn btn-sm btn-danger shadow-sm" title="Recusar, apagar e bloquear CPF e telefone">
+                                    <i class="bi bi-slash-circle"></i> Bloquear
+                                </button>
+                            </form>
+                        </div>
                         {% endif %}
                         <div class="btn-group shadow-sm">
                             <a href="{{ url_for('admin.detalhe_imovel', id=imovel.id) }}" class="btn btn-sm btn-outline-secondary" title="Ver Detalhes">

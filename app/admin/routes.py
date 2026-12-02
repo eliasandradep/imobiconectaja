@@ -137,6 +137,10 @@ def _permuta_do_form():
 @admin_bp.route('/imoveis')
 @login_required
 def listar_imoveis():
+    from ..antifraude import limpar_expirados
+    removidos = limpar_expirados(current_user.imobiliaria_id)
+    if removidos:
+        flash(f"{removidos} imóvel(is) pendente(s) há mais de 30 dias sem aprovação foram removidos.", "info")
     page       = request.args.get('page', 1, type=int)
     pendentes  = request.args.get('pendentes') == '1'
     query      = Imovel.query.filter_by(imobiliaria_id=current_user.imobiliaria_id)
@@ -155,9 +159,64 @@ def publicar_imovel(id):
     """Aprova um imóvel enviado pelo proprietário (WhatsApp/portal) e o publica no site."""
     imovel = Imovel.query.filter_by(id=id, imobiliaria_id=current_user.imobiliaria_id).first_or_404()
     imovel.status_publicacao = 'publicado'
+    imovel.alerta_moderacao = None
     db.session.commit()
     flash(f"Imóvel {imovel.codigo_ref} publicado no site.", "success")
     return redirect(request.referrer or url_for('admin.listar_imoveis'))
+
+
+@admin_bp.route('/imoveis/<int:id>/recusar', methods=['POST'])
+@login_required
+def recusar_imovel(id):
+    """
+    Recusa um imóvel pendente: apaga o imóvel e as fotos. Com "bloquear", impede novos
+    cadastros do mesmo CPF e telefone(s) e remove o proprietário se ele não tiver outros vínculos.
+    """
+    from ..antifraude import bloquear, remover_arquivos_imovel, remover_proprietario_se_orfao
+    imob_id = current_user.imobiliaria_id
+    imovel = Imovel.query.filter_by(id=id, imobiliaria_id=imob_id, status_publicacao='pendente').first_or_404()
+    ref, pessoa = imovel.codigo_ref, imovel.proprietario
+    bloquear_dono = bool(request.form.get('bloquear'))
+
+    if bloquear_dono and pessoa:
+        motivo = f'Anúncio {ref} recusado por {current_user.nome}'
+        bloquear(imob_id, 'cpf', pessoa.documento, motivo)
+        for t in pessoa.telefones:
+            bloquear(imob_id, 'telefone', t.numero, motivo)
+
+    remover_arquivos_imovel(imovel)
+    db.session.delete(imovel)
+    db.session.flush()
+    if bloquear_dono:
+        remover_proprietario_se_orfao(pessoa)
+    db.session.commit()
+    flash(f"Imóvel {ref} recusado e removido." +
+          (" CPF e telefone bloqueados para novos cadastros." if bloquear_dono and pessoa else ""), "success")
+    return redirect(url_for('admin.listar_imoveis', pendentes=1))
+
+
+@admin_bp.route('/bloqueios')
+@login_required
+def listar_bloqueios():
+    from datetime import datetime
+    from ..models import BloqueioCadastro
+    agora = datetime.utcnow()
+    bloqueios = (BloqueioCadastro.query
+                 .filter(BloqueioCadastro.imobiliaria_id == current_user.imobiliaria_id,
+                         db.or_(BloqueioCadastro.expira_em.is_(None), BloqueioCadastro.expira_em > agora))
+                 .order_by(BloqueioCadastro.criado_em.desc()).all())
+    return render_template('admin/bloqueios.html', bloqueios=bloqueios)
+
+
+@admin_bp.route('/bloqueios/<int:id>/remover', methods=['POST'])
+@login_required
+def remover_bloqueio(id):
+    from ..models import BloqueioCadastro
+    b = BloqueioCadastro.query.filter_by(id=id, imobiliaria_id=current_user.imobiliaria_id).first_or_404()
+    db.session.delete(b)
+    db.session.commit()
+    flash("Bloqueio removido.", "success")
+    return redirect(url_for('admin.listar_bloqueios'))
 
 # --- GESTÃO DE IMÓVEIS (VERSÃO CONGELADA) ---
 
@@ -299,8 +358,8 @@ def editar_imovel(id):
 def excluir_imovel(id):
     imovel = Imovel.query.filter_by(id=id, imobiliaria_id=current_user.imobiliaria_id).first_or_404()
     try:
-        diretorio = os.path.join('app', 'static', 'uploads', str(current_user.imobiliaria_id), str(imovel.id))
-        if os.path.exists(diretorio): shutil.rmtree(diretorio)
+        from ..antifraude import remover_arquivos_imovel
+        remover_arquivos_imovel(imovel)
         db.session.delete(imovel)
         db.session.commit()
         flash("Imóvel removido!", "success")
